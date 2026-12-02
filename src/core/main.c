@@ -3538,6 +3538,20 @@ static int run_systemd(int argc, char *argv[]) {
         _cleanup_hashmap_free_ Hashmap *named_listen_fds = NULL;
         char *switch_root_dir = NULL, *switch_root_init = NULL;
         usec_t before_startup, after_startup;
+        bool trace_startup = false;
+        struct {
+                const char *phase;
+                usec_t timestamp;
+        } startup_trace[12] = {};
+        size_t n_startup_trace = 0;
+
+#define BOOT_TIMING_MARK(phase_name)                                            \
+        do {                                                                   \
+                if (trace_startup && n_startup_trace < ELEMENTSOF(startup_trace)) { \
+                        startup_trace[n_startup_trace].phase = phase_name;      \
+                        startup_trace[n_startup_trace++].timestamp = now(CLOCK_MONOTONIC); \
+                }                                                              \
+        } while (false)
         static char systemd[] = "systemd";
         const char *error_message = NULL;
         uint64_t saved_ambient_set = 0;
@@ -3629,6 +3643,8 @@ static int run_systemd(int argc, char *argv[]) {
                                         goto finish;
                         }
 
+                        trace_startup = !skip_setup && !in_initrd();
+                        BOOT_TIMING_MARK("mac-init-and-clock-begin");
                         r = mac_init();
                         if (r < 0) {
                                 error_message = "Failed to initialize MAC support";
@@ -3657,6 +3673,7 @@ static int run_systemd(int argc, char *argv[]) {
                         kernel_timestamp = DUAL_TIMESTAMP_NULL;
                 }
 
+                BOOT_TIMING_MARK("coredump-and-environment-begin");
                 initialize_coredump(skip_setup);
 
                 r = fixup_environment();
@@ -3676,11 +3693,13 @@ static int run_systemd(int argc, char *argv[]) {
                 if (r < 0)
                         log_warning_errno(r, "Failed to redirect standard streams to /dev/null, ignoring: %m");
 
+                BOOT_TIMING_MARK("kmod-begin");
                 /* Load the kernel modules early. */
                 if (!skip_setup)
                         (void) kmod_setup();
 
                 /* Mount /proc, /sys and friends, so that /proc/cmdline and /proc/$PID/fd is available. */
+                BOOT_TIMING_MARK("api-mounts-begin");
                 r = mount_setup(loaded_policy, skip_setup);
                 if (r < 0) {
                         error_message = "Failed to mount API filesystems";
@@ -3688,6 +3707,7 @@ static int run_systemd(int argc, char *argv[]) {
                 }
 
                 /* The efivarfs is now mounted, let's lock down the system token. */
+                BOOT_TIMING_MARK("efi-lockdown-begin");
                 lock_down_efi_variables();
 
         } else {
@@ -3719,6 +3739,7 @@ static int run_systemd(int argc, char *argv[]) {
         if (getpid_cached() == 1 || invoked_by_systemd())
                 (void) ignore_signals(SIGNALS_IGNORE);
 
+        BOOT_TIMING_MARK("manager-config-begin");
         (void) parse_configuration(&saved_rlimit_nofile, &saved_rlimit_memlock);
 
         r = parse_argv(argc, argv);
@@ -3782,6 +3803,7 @@ static int run_systemd(int argc, char *argv[]) {
                 /* Make /usr/ read-only */
                 apply_protect_system(skip_setup);
 
+                BOOT_TIMING_MARK("fd-collection-and-console-begin");
                 /* Close logging fds, in order not to confuse collecting passed fds and terminal logic below */
                 log_close();
 
@@ -3797,6 +3819,7 @@ static int run_systemd(int argc, char *argv[]) {
                 log_open();
         }
 
+        BOOT_TIMING_MARK("execution-mode-and-cgroup-check-begin");
         log_execution_mode(&first_boot);
 
         r = cg_has_legacy();
@@ -3823,6 +3846,7 @@ static int run_systemd(int argc, char *argv[]) {
                 goto finish;
         }
 
+        BOOT_TIMING_MARK("initialize-runtime-begin");
         r = initialize_runtime(skip_setup,
                                first_boot,
                                &saved_rlimit_nofile,
@@ -3832,6 +3856,7 @@ static int run_systemd(int argc, char *argv[]) {
         if (r < 0)
                 goto finish;
 
+        BOOT_TIMING_MARK("manager-new-begin");
         r = manager_new(arg_runtime_scope,
                         arg_action == ACTION_TEST ? MANAGER_TEST_FULL : 0,
                         &m);
@@ -3843,6 +3868,7 @@ static int run_systemd(int argc, char *argv[]) {
                 goto finish;
         }
 
+        BOOT_TIMING_MARK("manager-settings-begin");
         m->timestamps[MANAGER_TIMESTAMP_KERNEL] = kernel_timestamp;
         m->timestamps[MANAGER_TIMESTAMP_INITRD] = initrd_timestamp;
         m->timestamps[MANAGER_TIMESTAMP_USERSPACE] = userspace_timestamp;
@@ -3861,11 +3887,19 @@ static int run_systemd(int argc, char *argv[]) {
 
         before_startup = now(CLOCK_MONOTONIC);
 
+        BOOT_TIMING_MARK("manager-startup-begin");
         r = manager_startup(m, arg_serialization, fds, named_listen_fds, /* root= */ NULL);
         if (r < 0) {
                 error_message = "Failed to start up manager";
                 goto finish;
         }
+
+        if (arg_switched_root)
+                for (size_t i = 0; i < n_startup_trace; i++)
+                        log_info("boot-timing pid1 %s monotonic_us=%" PRIu64,
+                                 startup_trace[i].phase, startup_trace[i].timestamp);
+
+#undef BOOT_TIMING_MARK
 
         /* This will close all file descriptors that were opened, but not claimed by any unit. */
         fds = fdset_free(fds);
